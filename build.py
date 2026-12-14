@@ -15,7 +15,7 @@ Writes  <out>/v1/current.json              which base versions are available
 TfL's live arrivals carry `baseVersion` and `tripId`. `baseVersion` picks the folder and
 `tripId` is the journey number in the file. See README.md for the file layout.
 """
-import argparse, collections, datetime, io, json, math, os, re, shutil, sys, time
+import argparse, collections, datetime, io, json, os, re, shutil, sys, time
 import urllib.error, urllib.parse, urllib.request, zipfile
 from html import unescape
 
@@ -68,27 +68,13 @@ def records(xml, name):
         yield {k.decode(): v.decode() for k, v in re.findall(rb'(\w+)="([^"]*)"', m[1])}, m[2] or b""
 
 
-def same_place(a, b):
-    """Do two stops, one from each direction, share a column of the diagram?"""
-    if a[6] and a[6] == b[6]:
-        return True
-    metres = math.hypot((a[4] - b[4]) * 111_320, (a[5] - b[5]) * 69_300)
-    plain = [re.sub(r"[^a-z0-9]", "", re.sub("station|stn", "", s[2].lower())) for s in (a, b)]
-    if plain[0] == plain[1] and metres <= 400:
-        return True
-    words = [{w for w in re.split(r"[^a-z0-9]+", s[2].lower()) if len(w) > 2} - COMMON for s in (a, b)]
-    return metres <= 140 and bool(words[0] & words[1])
-
-
-COMMON = set("the and for stn station road street str lane avenue ave bus stop".split())
-
-
 def columns(out, back):
-    """Outbound left to right, inbound right to left, paired where they share a place."""
+    """Outbound left to right, inbound right to left, paired where both call at one stop area.
+    Between pairs, stops only inbound buses use come first."""
     back = back[::-1]
     n, m = len(out), len(back)
     best = [[0] * (m + 1) for _ in range(n + 1)]
-    same = [[same_place(a, b) for b in back] for a in out]
+    same = [[bool(a[6]) and a[6] == b[6] for b in back] for a in out]
     for i in range(n - 1, -1, -1):
         for j in range(m - 1, -1, -1):
             best[i][j] = max(best[i + 1][j], best[i][j + 1], best[i + 1][j + 1] + 1 if same[i][j] else 0)
@@ -96,10 +82,10 @@ def columns(out, back):
     while i < n or j < m:
         if i < n and j < m and same[i][j] and best[i][j] == best[i + 1][j + 1] + 1:
             pairs.append([i, m - 1 - j]); i += 1; j += 1
-        elif j == m or (i < n and best[i + 1][j] >= best[i][j + 1]):
-            pairs.append([i, -1]); i += 1
-        else:
+        elif i == n or (j < m and best[i][j + 1] >= best[i + 1][j]):
             pairs.append([-1, m - 1 - j]); j += 1
+        else:
+            pairs.append([i, -1]); i += 1
     return pairs
 
 
