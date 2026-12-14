@@ -15,7 +15,7 @@ Writes  <out>/v1/current.json              which base versions are available
 TfL's live arrivals carry `baseVersion` and `tripId`. `baseVersion` picks the folder and
 `tripId` is the journey number in the file. See README.md for the file layout.
 """
-import argparse, collections, datetime, io, json, os, re, shutil, sys, time
+import argparse, collections, concurrent.futures, datetime, io, json, os, re, shutil, sys, time
 import urllib.error, urllib.parse, urllib.request, zipfile
 from html import unescape
 
@@ -328,9 +328,9 @@ def main():
         print(json.dumps({"current": current, "bases": wanted}))
         return
     have = os.path.join(args.out, "v1")
-    for base in wanted:
-        if args.base or not os.path.isdir(os.path.join(have, base)):
-            build(base, args.out)
+    missing = [b for b in wanted if args.base or not os.path.isdir(os.path.join(have, b))]
+    with concurrent.futures.ProcessPoolExecutor() as pool:
+        list(pool.map(build, missing, [args.out] * len(missing)))
     kept = sorted(b for b in os.listdir(have) if b.isdigit())
     for old in kept:
         if not args.base and old not in wanted:
