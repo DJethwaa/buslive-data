@@ -2,10 +2,12 @@
 
 TfL's published bus schedules, as one small JSON file per route. Used by the BusLive apps.
 
-TfL's own files (<https://ibus.data.tfl.gov.uk/>) cover all of London in about 140 MB of zipped XML. `build.py` turns them into files of about 5 to 40 KB each. A GitHub Action checks TfL every day and republishes when TfL brings out a new version.
+TfL's own files (<https://ibus.data.tfl.gov.uk/>) cover all of London in about 140 MB of zipped XML. `build.py` turns them into files of about 5 to 40 KB each. A GitHub Action rebuilds them every morning and whenever TfL brings out a new version. Trips without passengers are left out.
 
 - `https://djethwaa.github.io/buslive-data/v1/current.json`: the versions available
 - `https://djethwaa.github.io/buslive-data/v1/<base version>/<ROUTE>.json`: one route
+- `https://djethwaa.github.io/buslive-data/v1/vehicles.json`: registration to fleet number and operator
+- `https://djethwaa.github.io/buslive-data/v1/usual.json`: the kinds of bus each route normally has, from several looks a day at TfL's live arrivals (`seen/`). A route is listed once it has 10 days of them
 
 ## Matching a live bus
 
@@ -17,7 +19,8 @@ TfL's own files (<https://ibus.data.tfl.gov.uk/>) cover all of London in about 1
 |---|---|
 | `lines` | TfL's internal line numbers, used as `LineRef` in the Bus Open Data Service |
 | `stops` | NaPTAN code, SMS code, name, stop letter, latitude, longitude, stop area |
-| `patterns` | direction (1 outbound, 2 inbound), type, positions in `stops`, destination |
+| `columns` | stops side by side for a line diagram: outbound position in `stops`, inbound position in `stops`, -1 for none |
+| `patterns` | direction (1 outbound, 2 inbound), positions in `stops`, destination |
 | `profiles` | seconds from the journey's start to the first stop, then from each stop to the next |
 | `operators` | operator name |
 | `calendars` | the dates a block runs |

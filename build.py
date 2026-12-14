@@ -7,16 +7,23 @@ Source: https://ibus.data.tfl.gov.uk/ (TfL open data). Standard library only.
 
 Writes  <out>/v1/current.json              which base versions are available
         <out>/v1/<base>/<ROUTE>.json       everything the apps need for one route
+        <out>/v1/vehicles.json             registration -> fleet number and operator
+        <out>/v1/usual.json                the kinds of bus each route normally has
+
+    python3 build.py --sample              note which kinds of bus are on each route now
 
 TfL's live arrivals carry `baseVersion` and `tripId`. `baseVersion` picks the folder and
 `tripId` is the journey number in the file. See README.md for the file layout.
 """
-import argparse, collections, datetime, io, json, os, re, shutil, sys, time
+import argparse, collections, datetime, io, json, math, os, re, shutil, sys, time
 import urllib.error, urllib.parse, urllib.request, zipfile
 from html import unescape
 
 BUCKET = "https://s3-eu-west-1.amazonaws.com/ibus.data.tfl.gov.uk/"
 FORMAT = 1
+IN_SERVICE = 1  # pattern type of a trip the public can ride; the rest are moves to a stand or garage
+SEEN = "seen"  # daily counts of the kinds of bus on each route, kept in the repository
+SEEN_DAYS, SEEN_ENOUGH = 42, 10
 KEEP = 3  # base versions kept online, so a changeover never leaves a phone without its file
 
 
@@ -59,6 +66,89 @@ def records(xml, name):
     """(attributes, body) of each <name ...>...</name>."""
     for m in re.finditer(rb"<" + name + rb" ([^>]*?)(?:/>|>(.*?)</" + name + rb">)", xml, re.S):
         yield {k.decode(): v.decode() for k, v in re.findall(rb'(\w+)="([^"]*)"', m[1])}, m[2] or b""
+
+
+def same_place(a, b):
+    """Do two stops, one from each direction, share a column of the diagram?"""
+    if a[6] and a[6] == b[6]:
+        return True
+    metres = math.hypot((a[4] - b[4]) * 111_320, (a[5] - b[5]) * 69_300)
+    plain = [re.sub(r"[^a-z0-9]", "", re.sub("station|stn", "", s[2].lower())) for s in (a, b)]
+    if plain[0] == plain[1] and metres <= 400:
+        return True
+    words = [{w for w in re.split(r"[^a-z0-9]+", s[2].lower()) if len(w) > 2} - COMMON for s in (a, b)]
+    return metres <= 140 and bool(words[0] & words[1])
+
+
+COMMON = set("the and for stn station road street str lane avenue ave bus stop".split())
+
+
+def columns(out, back):
+    """Outbound left to right, inbound right to left, paired where they share a place."""
+    back = back[::-1]
+    n, m = len(out), len(back)
+    best = [[0] * (m + 1) for _ in range(n + 1)]
+    same = [[same_place(a, b) for b in back] for a in out]
+    for i in range(n - 1, -1, -1):
+        for j in range(m - 1, -1, -1):
+            best[i][j] = max(best[i + 1][j], best[i][j + 1], best[i + 1][j + 1] + 1 if same[i][j] else 0)
+    pairs, i, j = [], 0, 0
+    while i < n or j < m:
+        if i < n and j < m and same[i][j] and best[i][j] == best[i + 1][j + 1] + 1:
+            pairs.append([i, m - 1 - j]); i += 1; j += 1
+        elif j == m or (i < n and best[i + 1][j] >= best[i][j + 1]):
+            pairs.append([i, -1]); i += 1
+        else:
+            pairs.append([-1, m - 1 - j]); j += 1
+    return pairs
+
+
+def fleet(base):
+    found = {}
+    for _, b in records(next(iter(unzip(f"Base_Version_{base}/Vehicle_{base}.zip").values())), b"Vehicle"):
+        reg = tag(b, b"Registration_Number").upper().replace(" ", "")
+        if reg:
+            found[reg] = [tag(b, b"Bonnet_No"), tag(b, b"Operator_Agency")]
+    return found
+
+
+def kind(number):
+    """LT of LT123, 12 of 12345: how operators number one kind of bus."""
+    m = re.match(r"[A-Za-z]+", number)
+    return m[0].upper() if m else number[:2]
+
+
+def sample(base):
+    req = urllib.request.Request("https://api.tfl.gov.uk/Mode/bus/Arrivals?count=2", headers={"User-Agent": "buslive-data"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        live = {(a["lineName"].upper(), a["vehicleId"]) for a in json.load(r) if a.get("vehicleId")}
+    vehicles, today = fleet(base), datetime.datetime.now(datetime.timezone.utc).date()
+    os.makedirs(SEEN, exist_ok=True)
+    path = os.path.join(SEEN, f"{today}.json")
+    counts = json.load(open(path)) if os.path.exists(path) else {}
+    for route, reg in live:
+        if vehicles.get(reg, [""])[0]:
+            k = kind(vehicles[reg][0])
+            counts.setdefault(route, {})[k] = counts.get(route, {}).get(k, 0) + 1
+    with open(path, "w") as f:
+        json.dump(counts, f, separators=(",", ":"), sort_keys=True)
+    for old in sorted(os.listdir(SEEN)):
+        if old[:10] < str(today - datetime.timedelta(days=SEEN_DAYS)):
+            os.remove(os.path.join(SEEN, old))
+    print(f"{len(live)} buses on {len(counts)} routes noted")
+
+
+def usual():
+    """Kinds of bus making up at least 1 in 50 of those seen on a route, once there is enough to go on."""
+    days = sorted(os.listdir(SEEN)) if os.path.isdir(SEEN) else []
+    totals, seen_on = collections.defaultdict(collections.Counter), collections.Counter()
+    for day in days:
+        for route, counts in json.load(open(os.path.join(SEEN, day))).items():
+            totals[route].update(counts)
+            seen_on[route] += 1
+    return {"days": len(days), "routes": {
+        r: sorted(k for k, n in c.items() if n * 50 >= sum(c.values()))
+        for r, c in sorted(totals.items()) if seen_on[r] >= SEEN_ENOUGH and sum(c.values()) >= 100}}
 
 
 def build(base, out):
@@ -140,6 +230,9 @@ def build(base, out):
             pattern, block, trip, start = journeys.pop(j)
             p = patterns.get(pattern)
             days = calendar.get(block)
+            if p is not None and p["t"] != IN_SERVICE:
+                skipped["not in service"] += 1
+                return
             if p is None or not days or block not in blocks:
                 skipped["no pattern, block or day"] += 1
                 return
@@ -190,8 +283,9 @@ def build(base, out):
                 pattern_ix[pattern] = len(pats)
                 p = patterns[pattern]
                 served = [(s, d) for _, _, s, d in p["s"] if s in stops]
-                pats.append([p["d"], p["t"], [stop_ix.setdefault(s, len(stop_ix)) for s, _ in served],
-                             next((destinations.get(d, "") for _, d in served if d), "")])
+                # The blind can show places on the way first; the last one is where the bus ends up.
+                pats.append([p["d"], [stop_ix.setdefault(s, len(stop_ix)) for s, _ in served],
+                             next((destinations.get(d, "") for _, d in reversed(served) if d), "")])
             if block not in block_ix:
                 block_ix[block] = len(blks)
                 no, running, op, days = r["blocks"][block]
@@ -199,9 +293,21 @@ def build(base, out):
         profiles = [None] * len(r["profiles"])
         for times, i in r["profiles"].items():  # gaps between stops are smaller than running totals
             profiles[i] = [times[0]] + [b - a for a, b in zip(times, times[1:])]
+        # The diagram follows each direction's busiest pattern, the longer one if two tie.
+        runs, main = collections.Counter(), {}
+        for _, pattern, block, *_ in r["journeys"]:
+            runs[pattern_ix[pattern]] += len(r["blocks"][block][3])
+        for i, n in sorted(runs.items()):
+            d = pats[i][0]
+            if d in (1, 2) and (d not in main or (n, len(pats[i][1])) > (runs[main[d]], len(pats[main[d]][1]))):
+                main[d] = i
+        ahead, back = (pats[main[d]][1] if d in main else [] for d in (1, 2))
+        listed = [stops[s] for s in stop_ix]
+        pairs = columns([listed[s] for s in ahead], [listed[s] for s in back])
         doc = {
             "v": FORMAT, "base": base, "route": route, "lines": logical.get(route, []),
-            "stops": [stops[s] for s in stop_ix],
+            "stops": listed,
+            "columns": [[ahead[a] if a >= 0 else -1, back[b] if b >= 0 else -1] for a, b in pairs],
             "patterns": pats, "profiles": profiles,
             "operators": [operators.get(o, o) for o in operator_ix],
             "calendars": [list(c) for c in calendar_ix],
@@ -214,7 +320,7 @@ def build(base, out):
         total += len(data)
         count += len(doc["journeys"])
     print(f"{base}: {len(routes)} routes, {count:,} journeys, {total / 1e6:.1f} MB, skipped {dict(skipped)}, {time.time() - started:.0f}s")
-    if len(routes) < 500 or count < 300_000:
+    if len(routes) < 500 or count < 250_000:
         sys.exit("Far fewer routes than London runs. Nothing published.")
 
 
@@ -222,12 +328,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default="public")
     ap.add_argument("--base", action="append", help="build only this version")
+    ap.add_argument("--sample", action="store_true", help="note the kinds of bus out now, build nothing")
     ap.add_argument("--versions", action="store_true", help="print the versions TfL has out, build nothing")
     args = ap.parse_args()
     xml = get("Base_Version.xml").decode()
     current = re.search(r"<Base_Version>(\d+)<", xml)[1]
     folders = sorted({k.split("/")[0][13:] for k in listing("Base_Version_2") if "/" in k})
     wanted = args.base or [b for b in folders if b <= current][-KEEP:] + [b for b in folders if b > current]
+    if args.sample:
+        sample(current)
+        return
     if args.versions:
         print(json.dumps({"current": current, "bases": wanted}))
         return
@@ -239,6 +349,9 @@ def main():
     for old in kept:
         if not args.base and old not in wanted:
             shutil.rmtree(os.path.join(have, old))
+    for name, data in (("vehicles", fleet(current)), ("usual", usual())):
+        with open(os.path.join(have, name + ".json"), "w") as f:
+            json.dump(data, f, separators=(",", ":"), ensure_ascii=False)
     info = {"v": FORMAT, "current": current, "bases": sorted(b for b in os.listdir(have) if b.isdigit()),
             "from": re.search(r"<Valid_From>([^<]*)<", xml)[1], "to": re.search(r"<Valid_To>([^<]*)<", xml)[1]}
     with open(os.path.join(have, "current.json"), "w") as f:
